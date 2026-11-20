@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from src.core.database import get_connection
+from src.core.phones import normalize_phone, phone_variants
 
 
 class DuplicateStatementError(Exception):
@@ -41,10 +42,15 @@ class NewStatement:
 
 # --- Pessoas -----------------------------------------------------------------------
 
+_PERSON_COLUMNS = "id, name, phone, active"
+
+
 def create_person(name: str, phone: Optional[str] = None) -> int:
+    """Cadastra uma pessoa. O telefone é padronizado (levanta ValueError se for inválido)."""
+    normalized = normalize_phone(phone) if phone else None
     with get_connection() as conn:
         try:
-            cursor = conn.execute("INSERT INTO people (name, phone) VALUES (?, ?)", (name, phone))
+            cursor = conn.execute("INSERT INTO people (name, phone) VALUES (?, ?)", (name, normalized))
         except sqlite3.IntegrityError as exc:
             if "UNIQUE" in str(exc):
                 raise DuplicatePersonError(name) from exc
@@ -52,19 +58,112 @@ def create_person(name: str, phone: Optional[str] = None) -> int:
     return cursor.lastrowid
 
 
-def list_people() -> list[sqlite3.Row]:
+def update_person(person_id: int, phone: Optional[str] = None, active: Optional[bool] = None) -> bool:
+    """Atualiza telefone e/ou situação (ativo). Os gastos continuam ligados ao id da pessoa.
+
+    Retorna False se a pessoa não existe.
+    """
+    fields, values = [], []
+    if phone is not None:
+        fields.append("phone = ?")
+        values.append(normalize_phone(phone))
+    if active is not None:
+        fields.append("active = ?")
+        values.append(1 if active else 0)
+    if not fields:
+        return get_person(person_id) is not None
+
     with get_connection() as conn:
-        return conn.execute("SELECT id, name, phone FROM people ORDER BY id").fetchall()
+        try:
+            cursor = conn.execute(
+                f"UPDATE people SET {', '.join(fields)} WHERE id = ?", (*values, person_id)
+            )
+        except sqlite3.IntegrityError as exc:
+            if "UNIQUE" in str(exc):
+                raise DuplicatePersonError(phone) from exc
+            raise
+    return cursor.rowcount > 0
+
+
+def list_people(active_only: bool = False) -> list[sqlite3.Row]:
+    query = f"SELECT {_PERSON_COLUMNS} FROM people"
+    if active_only:
+        query += " WHERE active = 1"
+    with get_connection() as conn:
+        return conn.execute(query + " ORDER BY id").fetchall()
 
 
 def get_person(person_id: int) -> Optional[sqlite3.Row]:
     with get_connection() as conn:
-        return conn.execute("SELECT id, name, phone FROM people WHERE id = ?", (person_id,)).fetchone()
+        return conn.execute(
+            f"SELECT {_PERSON_COLUMNS} FROM people WHERE id = ?", (person_id,)
+        ).fetchone()
 
 
 def get_person_by_phone(phone: str) -> Optional[sqlite3.Row]:
+    """Acha a pessoa pelo telefone, aceitando qualquer formatação (e o nono dígito)."""
+    try:
+        variants = phone_variants(normalize_phone(phone))
+    except ValueError:
+        return None
+    marks = ",".join("?" for _ in variants)
     with get_connection() as conn:
-        return conn.execute("SELECT id, name, phone FROM people WHERE phone = ?", (phone,)).fetchone()
+        return conn.execute(
+            f"SELECT {_PERSON_COLUMNS} FROM people WHERE phone IN ({marks})", variants
+        ).fetchone()
+
+
+# --- Mensagens do WhatsApp -----------------------------------------------------------
+
+def mark_message_processed(message_id: str) -> bool:
+    """Registra a mensagem. Retorna False se ela já tinha sido recebida (reenvio da Meta)."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO processed_messages (message_id) VALUES (?)", (message_id,)
+        )
+    return cursor.rowcount == 1
+
+
+# --- Rascunhos (documentos lidos, aguardando confirmação) ------------------------------
+
+def insert_draft(owner_id: int, identifier: Optional[str], payload: str, created_at: float) -> int:
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO drafts (owner_id, identifier, payload, created_at) VALUES (?, ?, ?, ?)",
+            (owner_id, identifier, payload, created_at),
+        )
+    return cursor.lastrowid
+
+
+def update_draft(draft_id: int, payload: str) -> None:
+    """Atualiza o rascunho. Se ele já foi apagado (gravado ou cancelado), não faz nada."""
+    with get_connection() as conn:
+        conn.execute("UPDATE drafts SET payload = ? WHERE id = ?", (payload, draft_id))
+
+
+def list_drafts(owner_id: int) -> list[sqlite3.Row]:
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT id, payload, created_at FROM drafts WHERE owner_id = ? ORDER BY id", (owner_id,)
+        ).fetchall()
+
+
+def delete_draft(draft_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
+
+
+def delete_expired_drafts(older_than: float) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM drafts WHERE created_at < ?", (older_than,))
+
+
+def draft_identifier_exists(identifier: Optional[str]) -> bool:
+    if not identifier:
+        return False
+    with get_connection() as conn:
+        row = conn.execute("SELECT 1 FROM drafts WHERE identifier = ? LIMIT 1", (identifier,)).fetchone()
+    return row is not None
 
 
 # --- Extratos ----------------------------------------------------------------------

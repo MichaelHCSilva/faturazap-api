@@ -27,6 +27,8 @@ HELP_TEXT = (
     "Não há nada em andamento. Envie um cupom (link do QR Code ou foto) ou uma fatura em PDF. "
     "Para ver seus gastos, use *Resumo* ou *Lançamentos*."
 )
+# Com mais itens que isto, a lista de "corrigir item" não cabe em botões: a pessoa digita o número.
+MAX_PICK_BUTTONS = 8
 _RESUME = {"continuar", "pendencias", "pendências"}
 _CANCEL = {"cancel", "cancelar"}
 
@@ -42,12 +44,17 @@ class Reply:
     text: str
     table: Optional[dict] = None
     chips: list[Chip] = field(default_factory=list)
+    status: str = "success"  # "success" | "warning" | "failed" | "error"
+
+
+def help_reply() -> Reply:
+    return Reply(HELP_TEXT, None, [Chip("📊 Resumo", "resumo"), Chip("🧾 Lançamentos", "lancamentos")])
 
 
 # --- Helpers -----------------------------------------------------------------------
 
-def _people() -> dict[int, str]:
-    return {row["id"]: row["name"] for row in repository.list_people()}
+def _people(active_only: bool = False) -> dict[int, str]:
+    return {row["id"]: row["name"] for row in repository.list_people(active_only)}
 
 
 def _origin(statement: NewStatement) -> str:
@@ -130,7 +137,7 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
     item = items[draft.index]
     chips = [
         Chip(("✓ " if pid in draft.selection else "") + name, f"toggle:{pid}")
-        for pid, name in _people().items()
+        for pid, name in _people(active_only=True).items()
     ]
     chips.append(Chip("▶ Próximo", "next"))
     chips.append(Chip("Só eu", "solo"))
@@ -145,7 +152,6 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
         chips,
     )
 
-
 def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
     table, _ = _final_table(draft, owner_id)
     return Reply(
@@ -158,12 +164,15 @@ def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
         ],
     )
 
-
 def _pick_prompt(draft: Draft) -> Reply:
-    chips = [
-        Chip(f"{i + 1}. {item.description[:16]}", f"fixitem:{i}")
-        for i, item in enumerate(draft.statement.items)
-    ]
+    items = draft.statement.items
+    if len(items) > MAX_PICK_BUTTONS:
+        return Reply(
+            f"Qual item você quer corrigir? Digite o número dele (1 a {len(items)}).",
+            None,
+            [Chip("↩ Voltar", "back")],
+        )
+    chips = [Chip(f"{i + 1}. {item.description[:16]}", f"fixitem:{i}") for i, item in enumerate(items)]
     chips.append(Chip("↩ Voltar", "back"))
     return Reply("Qual item você quer corrigir?", None, chips)
 
@@ -219,7 +228,7 @@ def add_document(owner_id: int, statement: NewStatement) -> Reply:
     if drafts.count(owner_id) > 1:
         return Reply(
             f"✅ Li *{_origin(statement)}*: {format_brl(statement.total_amount)}. "
-            f"Já está na fila; pergunto assim que terminarmos o documento atual."
+            f"Já está na fila. Para ver o documento que está em andamento, digite *continuar*."
         )
     return _prompt(owner_id, draft)
 
@@ -261,7 +270,7 @@ def _on_item(owner_id: int, draft: Draft, cmd: str) -> Optional[Reply]:
             person_id = int(cmd.split(":", 1)[1])
         except ValueError:
             return None
-        if person_id not in _people():
+        if person_id not in _people(active_only=True):
             return None
         if person_id in draft.selection:
             draft.selection.remove(person_id)
@@ -311,9 +320,10 @@ def _on_pick(owner_id: int, draft: Draft, cmd: str) -> Optional[Reply]:
     if cmd == "back":
         draft.state = CONFIRM
         return _prompt(owner_id, draft)
-    if cmd.startswith("fixitem:"):
+    if cmd.startswith("fixitem:") or cmd.isdigit():
         try:
-            index = int(cmd.split(":", 1)[1])
+            # botão: "fixitem:<posição a partir de 0>"; digitado: "<número a partir de 1>"
+            index = int(cmd.split(":", 1)[1]) if ":" in cmd else int(cmd) - 1
         except ValueError:
             return None
         if not 0 <= index < len(draft.statement.items):
@@ -331,7 +341,7 @@ def handle_message(owner_id: int, text: str) -> Reply:
     """Recebe o comando (valor de um botão ou texto digitado) e devolve o próximo passo."""
     draft = drafts.current(owner_id)
     if draft is None:
-        return Reply(HELP_TEXT)
+        return help_reply()
 
     cmd = text.strip().lower()
     if cmd in _RESUME:
@@ -345,4 +355,5 @@ def handle_message(owner_id: int, text: str) -> Reply:
     reply = _HANDLERS[draft.state](owner_id, draft, cmd)
     if reply is None:
         return _with_note(_prompt(owner_id, draft), "Não entendi. Use os botões abaixo.")
+    drafts.save(draft)  # guarda o ponto da conversa (se o rascunho foi gravado/cancelado, não faz nada)
     return reply

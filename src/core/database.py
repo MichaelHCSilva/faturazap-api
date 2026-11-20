@@ -12,7 +12,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    phone TEXT UNIQUE,
+    phone TEXT UNIQUE,          -- só dígitos, com código do país (ex.: 5541999999999)
+    active INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -60,6 +61,24 @@ CREATE TABLE IF NOT EXISTS item_shares (
     UNIQUE (item_id, person_id)
 );
 
+-- Mensagens do WhatsApp já tratadas: a Meta reenvia se não responder rápido, e o mesmo
+-- cupom não pode ser processado duas vezes.
+CREATE TABLE IF NOT EXISTS processed_messages (
+    message_id TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Documentos lidos que aguardam a confirmação do usuário (não são gastos ainda).
+-- O estado da conversa fica aqui para sobreviver a reinício do servidor.
+CREATE TABLE IF NOT EXISTS drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    identifier TEXT,
+    payload TEXT NOT NULL,      -- JSON: documento lido + estado da conversa
+    created_at REAL NOT NULL,   -- epoch, para expirar rascunhos antigos
+    FOREIGN KEY (owner_id) REFERENCES people (id)
+);
+
 CREATE TABLE IF NOT EXISTS failed_qrcodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     qrcode_url TEXT NOT NULL UNIQUE,
@@ -76,6 +95,7 @@ MIGRATIONS = (
     ("statements", "identifier", "TEXT"),
     ("statements", "owner_id", "INTEGER REFERENCES people (id)"),
     ("failed_qrcodes", "owner_id", "INTEGER REFERENCES people (id)"),
+    ("people", "active", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 INDEXES = """
@@ -83,6 +103,8 @@ CREATE INDEX IF NOT EXISTS idx_statements_card_id ON statements (card_id);
 CREATE INDEX IF NOT EXISTS idx_statements_owner ON statements (owner_id);
 CREATE INDEX IF NOT EXISTS idx_items_statement_id ON statement_items (statement_id);
 CREATE INDEX IF NOT EXISTS idx_shares_person ON item_shares (person_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_owner ON drafts (owner_id, id);
+CREATE INDEX IF NOT EXISTS idx_drafts_identifier ON drafts (identifier);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_statements_identifier
     ON statements (identifier) WHERE identifier IS NOT NULL;
 """
@@ -120,6 +142,7 @@ def init_db() -> None:
         for table, column, ddl in MIGRATIONS:
             _ensure_column(conn, table, column, ddl)
         conn.executescript(INDEXES)
+        conn.execute("DELETE FROM processed_messages WHERE received_at < datetime('now', '-7 days')")
     logger.info("Banco de dados pronto em %s", config.DB_PATH)
 
 
