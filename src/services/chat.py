@@ -1,4 +1,4 @@
-
+#C:\Users\micha\OneDrive\Documentos\FaturaZap\src\services\chat.py
 """Casos de uso de mensagens, independentes do canal (simulador web ou WhatsApp).
 
 Cada função recebe a pessoa que está falando e devolve um `Reply` (texto, tabela e botões).
@@ -60,7 +60,7 @@ def handle_url(person, url: str) -> Reply:
 
 
 def handle_image(person, data: bytes, mime_type: str = "image/jpeg") -> Reply:
-    result = ingestion.read_image(data, mime_type)
+    result = ingestion.read_image(data, mime_type, owner_id=person["id"])
     if result.status == "success":
         return conversation.add_document(person["id"], result.statement)
     if result.status == "duplicate":

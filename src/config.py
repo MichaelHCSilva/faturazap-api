@@ -29,7 +29,7 @@ SEFAZ_USER_AGENT = (
 )
 # Só aceita links de domínios fiscais (evita que o webhook seja usado para acessar URLs arbitrárias).
 ALLOWED_QRCODE_HOST_SUFFIXES = (".gov.br",)
-MAX_PAGE_TEXT_CHARS = 60_000
+MAX_PAGE_TEXT_CHARS = 120_000
 
 # API
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024

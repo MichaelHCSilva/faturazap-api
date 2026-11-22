@@ -1,7 +1,7 @@
 #C:\Users\micha\OneDrive\Documentos\FaturaZap\src\services\conversation.py
 """Conversa guiada por cliques: mostra o documento lido, atribui cada item e só grava após confirmação.
 
-Fluxo (o estado fica no rascunho, em memória):
+Fluxo (o estado fica no rascunho, no banco):
     REVIEW  -> documento lido: "Tudo meu" ou "Dividir itens"
     ITEM    -> um item por vez: marca quem participou e segue
     CONFIRM -> tabela final com o responsável de cada item: "Gravar" ou "Corrigir"
@@ -27,6 +27,12 @@ HELP_TEXT = (
     "Não há nada em andamento. Envie um cupom (link do QR Code ou foto) ou uma fatura em PDF. "
     "Para ver seus gastos, use *Resumo* ou *Lançamentos*."
 )
+INCOMPLETE_ITEMS_TEXT = (
+    "⚠️ Não consegui capturar todos os itens do cupom (a soma dos itens lidos não confere com o total). "
+    "Envie uma foto pegando o cupom inteiro ou o link/QR Code da nota."
+)
+# Tolerância para arredondamento de centavos ao distribuir descontos/acréscimos nos itens.
+MAX_ROUNDING_DIFF = 0.10
 # Com mais itens que isto, a lista de "corrigir item" não cabe em botões: a pessoa digita o número.
 MAX_PICK_BUTTONS = 8
 _RESUME = {"continuar", "pendencias", "pendências"}
@@ -73,14 +79,27 @@ def _items_table(statement: NewStatement) -> dict:
     }
 
 
-def _sum_warning(statement: NewStatement) -> str:
+def _has_items_total_mismatch(statement: NewStatement) -> bool:
     items_sum = round(sum(item.amount for item in statement.items), 2)
-    if abs(items_sum - statement.total_amount) > 0.01:
-        return (
-            f"\n⚠️ A soma dos itens ({format_brl(items_sum)}) difere do total do documento "
-            f"({format_brl(statement.total_amount)})."
+    diff = round(abs(items_sum - statement.total_amount), 2)
+    if diff > MAX_ROUNDING_DIFF:
+        logger.warning(
+            "Divergência soma/total: items_count=%d items_sum=%.2f total_amount=%.2f diff=%.2f",
+            len(statement.items),
+            items_sum,
+            statement.total_amount,
+            diff,
         )
-    return ""
+        return True
+    if diff > 0:
+        logger.info(
+            "Diferença de arredondamento aceita: items_count=%d items_sum=%.2f total_amount=%.2f diff=%.2f",
+            len(statement.items),
+            items_sum,
+            statement.total_amount,
+            diff,
+        )
+    return False
 
 
 def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int, int]]]:
@@ -121,7 +140,7 @@ def _review_prompt(owner_id: int, draft: Draft) -> Reply:
     owner = repository.get_person(owner_id)
     return Reply(
         f"{owner['name']}, li *{_origin(statement)}* ({statement.due_date}): "
-        f"{format_brl(statement.total_amount)}. Confere se está certo:{_sum_warning(statement)}",
+        f"{format_brl(statement.total_amount)}. Confere se está certo:",
         _items_table(statement),
         [
             Chip("✅ Tudo meu", "mode:mine"),
@@ -152,6 +171,7 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
         chips,
     )
 
+
 def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
     table, _ = _final_table(draft, owner_id)
     return Reply(
@@ -163,6 +183,7 @@ def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
             Chip("🗑️ Cancelar", "cancel"),
         ],
     )
+
 
 def _pick_prompt(draft: Draft) -> Reply:
     items = draft.statement.items
@@ -221,6 +242,9 @@ def _details(owner_id: int, draft: Draft) -> Reply:
 
 def add_document(owner_id: int, statement: NewStatement) -> Reply:
     """Registra um documento lido (ainda sem gravar) e começa a conversa, ou o enfileira."""
+    if _has_items_total_mismatch(statement):
+        return Reply(INCOMPLETE_ITEMS_TEXT, status="warning")
+
     if drafts.has_identifier(statement.identifier):
         return Reply("ℹ️ Esse documento já está em andamento.")
 

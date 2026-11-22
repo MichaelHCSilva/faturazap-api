@@ -24,17 +24,26 @@ class GeminiError(Exception):
 
 
 _RECEIPT_RULES = """
-Extraia os dados de uma Nota Fiscal de Consumidor Eletrônica (NFC-e) brasileira.
-Regras:
-- store_name: nome do estabelecimento.
+Extraia os dados de uma Nota Fiscal de Consumidor Eletrônica (NFC-e) brasileira a partir da foto ou texto.
+A imagem pode ter sido ampliada, recortada ou ter brilho/contraste ajustado, e pode conter papel térmico gasto,
+reflexo, pouca luz ou mostrar apenas parte do cupom.
+Seja direto e preciso: extraia apenas o que estiver visível/presente, sem inventar valores.
+
+Tratamento de descontos, acréscimos e totais:
+- Identifique descontos gerais, descontos por item, fidelidade/clube, taxas de serviço/entrega ou acréscimos.
+- Se houver desconto no cupom/nota e os itens vierem com valor bruto antes do desconto, distribua/aplique o desconto proporcionalmente nos valores (`amount`) dos itens para que a soma dos itens corresponda ao valor líquido (`total_amount`) pago/a pagar, sem inventar itens inexistentes.
+- Se o desconto já estiver aplicado em cada item ou não houver desconto, mantenha os valores exatos do cupom/nota.
+- `total_amount` deve ser o valor líquido final a pagar / pago (ex.: 942.12). Se não constar, use null.
+
+Regras dos campos:
+- store_name: nome do estabelecimento (null se não constar).
 - cnpj: CNPJ do estabelecimento, somente dígitos (null se não constar).
-- purchase_date: data da compra no formato DD/MM/AAAA.
-- access_key: Chave de Acesso de 44 dígitos, somente dígitos (null se não constar).
-- city, street: cidade e logradouro do estabelecimento.
+- purchase_date: data da compra no formato DD/MM/AAAA (null se não constar).
+- access_key: Chave de Acesso de 44 dígitos, somente dígitos (remova espaços, pontos ou quebras de linha; retorne null se não constar ou não tiver 44 dígitos legíveis).
+- city, street: cidade e logradouro do estabelecimento (null se não constar).
 - number: número do endereço exatamente como impresso; null se for "0", "S/N" ou ausente.
-- total_amount: valor total a pagar.
-- items: description é o nome limpo do produto (sem o nome do mercado) e amount o valor total do item.
-Use null para o que não constar no documento. Não invente valores.
+- total_amount: valor total a pagar / pago em número decimal (ex.: 942.12); null se não constar.
+- items: itens visíveis no cupom; `description` é o nome limpo do produto (sem o nome do mercado) e `amount` o valor decimal do item já considerando eventuais descontos/acréscimos. Não invente itens fora do que aparece.
 """.strip()
 
 _STATEMENT_RULES = """
@@ -49,6 +58,13 @@ Regras:
   (nome do estabelecimento), city, street, number (quando constarem), amount e
   installment (ex.: "1/3"; null se for compra à vista).
 Use null para o que não constar no documento. Não invente valores.
+""".strip()
+
+_ACCESS_KEY_PROMPT = """
+Localize na imagem a Chave de Acesso de 44 dígitos numéricos de uma NFC-e/NF-e brasileira
+(geralmente exibida em blocos de 4 dígitos ou em sequência).
+Responda SOMENTE com os 44 dígitos contínuos, sem espaços ou texto extra.
+Se não houver uma chave completa de 44 dígitos legível, responda NAO_ENCONTRADA.
 """.strip()
 
 
@@ -93,9 +109,34 @@ def extract_receipt_from_text(page_text: str) -> ReceiptData:
 
 
 def extract_receipt_from_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> ReceiptData:
-    """Lê uma foto do cupom com o Gemini Vision."""
+    """Lê a foto tratada do cupom com o Gemini Vision (fallback quando o QR Code não lê)."""
     image = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
     return _extract([image, _RECEIPT_RULES], ReceiptData)
+
+
+@retry(
+    retry=retry_if_exception_type((ServerError, GeminiError)),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    reraise=True,
+)
+def extract_access_key_from_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> Optional[str]:
+    """Extrai apenas a chave de acesso de 44 dígitos da imagem, se visível."""
+    image = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    try:
+        response = _client().models.generate_content(
+            model=config.GEMINI_MODEL,
+            contents=[image, _ACCESS_KEY_PROMPT],
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+    except ServerError as exc:
+        logger.warning(f"Gemini indisponível na leitura da chave (503), tentando novamente... Erro: {exc}")
+        raise
+    except Exception as exc:
+        raise GeminiError(f"Falha ao ler a chave de acesso na imagem: {exc}") from exc
+
+    digits = re.sub(r"\D", "", response.text or "")
+    return digits if len(digits) == 44 else None
 
 
 def extract_statement_from_pdf(pdf_bytes: bytes) -> StatementData:
