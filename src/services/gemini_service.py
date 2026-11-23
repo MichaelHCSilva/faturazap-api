@@ -18,16 +18,20 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-
 class GeminiError(Exception):
     """Falha na chamada ao Gemini ou resposta fora do formato esperado."""
 
-
 _RECEIPT_RULES = """
-Extraia os dados de uma Nota Fiscal de Consumidor Eletrônica (NFC-e) brasileira a partir da foto ou texto.
+Extraia os dados de uma Nota Fiscal de Consumidor Eletrônica (NFC-e) brasileira ou comprovante de maquininha (POS)
+a partir da foto ou texto.
 A imagem pode ter sido ampliada, recortada ou ter brilho/contraste ajustado, e pode conter papel térmico gasto,
 reflexo, pouca luz ou mostrar apenas parte do cupom.
 Seja direto e preciso: extraia apenas o que estiver visível/presente, sem inventar valores.
+
+Comprovante de maquininha (POS / cartão / "VIA CLIENTE" sem lista de produtos):
+- Marque `is_pos: true` quando for comprovante de pagamento de maquininha (ex.: Cielo, Rede, Stone, Getnet, PagSeguro, Itaú/laranjinha) sem lista discriminada de itens no comprovante.
+- Se `is_pos` for true e não houver itens discriminados na imagem/texto, gere exatamente 1 item em `items` com `description` no formato "Compra em <store_name>" (ou "Compra no cartão" se não houver nome de loja) e `amount` igual a `total_amount`.
+- Se `is_pos` for true e houver itens visíveis ou informados, extraia/monte os itens e ajuste proporcionalmente os `amount` para que a soma bata exatamente com `total_amount`.
 
 Tratamento de descontos, acréscimos e totais:
 - Identifique descontos gerais, descontos por item, fidelidade/clube, taxas de serviço/entrega ou acréscimos.
@@ -43,6 +47,7 @@ Regras dos campos:
 - city, street: cidade e logradouro do estabelecimento (null se não constar).
 - number: número do endereço exatamente como impresso; null se for "0", "S/N" ou ausente.
 - total_amount: valor total a pagar / pago em número decimal (ex.: 942.12); null se não constar.
+- is_pos: true se for comprovante de maquininha de cartão sem lista de itens; false caso contrário.
 - items: itens visíveis no cupom; `description` é o nome limpo do produto (sem o nome do mercado) e `amount` o valor decimal do item já considerando eventuais descontos/acréscimos. Não invente itens fora do que aparece.
 """.strip()
 
@@ -109,7 +114,7 @@ def extract_receipt_from_text(page_text: str) -> ReceiptData:
 
 
 def extract_receipt_from_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> ReceiptData:
-    """Lê a foto tratada do cupom com o Gemini Vision (fallback quando o QR Code não lê)."""
+    """Lê a foto tratada do cupom ou comprovante com o Gemini Vision."""
     image = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
     return _extract([image, _RECEIPT_RULES], ReceiptData)
 

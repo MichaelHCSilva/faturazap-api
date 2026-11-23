@@ -12,7 +12,7 @@ class ReceiptItem(BaseModel):
 
 
 class ReceiptData(BaseModel):
-    """Dados de um cupom fiscal (NFC-e), vindo do texto da SEFAZ ou de uma foto."""
+    """Dados de um cupom fiscal (NFC-e) ou comprovante de pagamento, vindo de texto ou foto."""
     store_name: Optional[str]
     cnpj: Optional[str]
     purchase_date: Optional[str]
@@ -21,6 +21,7 @@ class ReceiptData(BaseModel):
     street: Optional[str]
     number: Optional[str]
     total_amount: Optional[float]
+    is_pos: Optional[bool] = False
     items: list[ReceiptItem]
 
 

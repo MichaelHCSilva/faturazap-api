@@ -58,6 +58,17 @@ def _normalize_access_key(value: Optional[str]) -> Optional[str]:
     return normalize_access_key(value)
 
 
+def _pos_identifier(data: ReceiptData, total: float, purchase_date: str) -> Optional[str]:
+    """Gera identificador estável para comprovante de maquininha sem chave de 44 dígitos."""
+    cnpj_digits = re.sub(r"\D", "", data.cnpj or "")
+    store_slug = re.sub(r"\W+", "", (data.store_name or "").lower())
+    origin = cnpj_digits or store_slug
+    if not origin:
+        return None
+    raw = f"pos:{origin}:{purchase_date}:{total:.2f}"
+    return "pos:" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
 def _access_key_from_url(url: str) -> Optional[str]:
     match = _ACCESS_KEY_IN_URL.search(url)
     return match.group() if match else None
@@ -249,29 +260,51 @@ def _receipt_to_statement(
     total = round(data.total_amount or 0.0, 2)
     if total <= 0:
         raise IngestionError("O valor total extraído é inválido ou zerado.")
-    if not data.items:
-        raise IngestionError("Nenhum item foi encontrado no documento.")
 
     purchase_date = data.purchase_date or _today()
     number = _resolve_address_number(data)
-    items = [
-        NewItem(
-            purchase_date=purchase_date,
-            description=(item.description or "").strip() or "Item sem descrição",
-            amount=round(item.amount or 0.0, 2),
-            city=data.city,
-            street=data.street,
-            number=number,
+
+    raw_items = data.items
+    if not raw_items and data.is_pos:
+        default_desc = (
+            f"Compra em {data.store_name.strip()}" if (data.store_name and data.store_name.strip()) else "Compra no cartão"
         )
-        for item in data.items
-    ]
+        items = [
+            NewItem(
+                purchase_date=purchase_date,
+                description=default_desc,
+                amount=total,
+                city=data.city,
+                street=data.street,
+                number=number,
+            )
+        ]
+    else:
+        if not raw_items:
+            raise IngestionError("Nenhum item foi encontrado no documento.")
+        items = [
+            NewItem(
+                purchase_date=purchase_date,
+                description=(item.description or "").strip() or "Item sem descrição",
+                amount=round(item.amount or 0.0, 2),
+                city=data.city,
+                street=data.street,
+                number=number,
+            )
+            for item in raw_items
+        ]
+
+    resolved_identifier = identifier
+    if not resolved_identifier and data.is_pos:
+        resolved_identifier = _pos_identifier(data, total, purchase_date)
+
     return NewStatement(
         card_name=card_name,
         store_name=data.store_name,
         due_date=purchase_date,
         total_amount=total,
         qrcode=qrcode,
-        identifier=identifier,
+        identifier=resolved_identifier,
         items=items,
     )
 
