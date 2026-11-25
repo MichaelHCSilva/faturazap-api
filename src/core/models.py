@@ -1,5 +1,4 @@
 #C:\Users\micha\OneDrive\Documentos\FaturaZap\src\core\models.py
-
 """Esquemas devolvidos pelo Gemini (usados como response_schema)."""
 from typing import Optional
 
@@ -12,7 +11,7 @@ class ReceiptItem(BaseModel):
 
 
 class ReceiptData(BaseModel):
-    """Dados de um cupom fiscal (NFC-e) ou comprovante de pagamento, vindo de texto ou foto."""
+    """Dados de um cupom fiscal (NFC-e) ou comprovante de pagamento, vindo de link ou foto."""
     store_name: Optional[str]
     cnpj: Optional[str]
     purchase_date: Optional[str]
@@ -23,6 +22,9 @@ class ReceiptData(BaseModel):
     total_amount: Optional[float]
     is_pos: Optional[bool] = False
     items: list[ReceiptItem]
+    is_complete: Optional[bool] = True   # false: imagem cortada ou faltam itens
+    is_legible: Optional[bool] = True    # false: texto borrado, escuro, com reflexo ou ilegível
+    guidance: Optional[str] = None       # o que está ruim na imagem e o que o usuário deve enviar
 
 
 class StatementItem(BaseModel):
@@ -43,3 +45,15 @@ class StatementData(BaseModel):
     barcode: Optional[str]
     pix_payload: Optional[str]
     items: list[StatementItem]
+
+
+class SplitAssignment(BaseModel):
+    """Quem dividiu um item (item numerado a partir de 1)."""
+    item: int
+    people: list[str]
+
+
+class SplitData(BaseModel):
+    """Divisão do cupom interpretada a partir da frase do usuário."""
+    assignments: list[SplitAssignment]
+    unclear: Optional[str] = None  # pergunta curta quando a frase for ambígua

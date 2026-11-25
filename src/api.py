@@ -1,5 +1,5 @@
 #C:\Users\micha\OneDrive\Documentos\FaturaZap\src\api.py
-"""API Flask do FaturaZap (Modo Produção - WhatsApp Oficial da Meta)."""
+"""API Flask do FaturaZap (WhatsApp oficial da Meta)."""
 import hashlib
 import hmac
 import logging
@@ -26,38 +26,31 @@ app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 
 init_db()
 
-UNKNOWN_NUMBER_MESSAGE = (
-    "Não reconheci este número. Peça a quem administra o FaturaZap para cadastrá-lo."
-)
+UNKNOWN_NUMBER_MESSAGE = "Não reconheci este número. Peça a quem administra o FaturaZap para cadastrá-lo."
 GENERIC_ERROR_MESSAGE = "❌ Tive um problema ao processar sua mensagem. Tente de novo em instantes."
 READING_MESSAGE = "🔎 Lendo o documento, só um instante..."
 UNSUPPORTED_MESSAGE = "Não entendi esse tipo de mensagem. Envie um texto, uma foto de cupom ou um PDF."
+INVALID_PHONE_MESSAGE = "❌ Telefone inválido. Use DDD + número (ex.: 41 99999-9999)."
 
 # A Meta exige resposta em poucos segundos e reenvia se demorarmos; a leitura por IA demora mais.
 # Por isso respondemos 200 na hora e processamos em segundo plano.
 _executor = ThreadPoolExecutor(max_workers=4)
-_phone_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+_phone_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
 _locks_guard = threading.Lock()
 
 
-# --- Helpers de Proteção e Requisição --------------------------------------------------
+# --- Helpers -----------------------------------------------------------------------
 
 def _reply(status: str, message: str, http_status: int = 200):
     return jsonify({"status": status, "response_message": message}), http_status
 
 
-def _admin_allowed() -> bool:
-    if config.ADMIN_TOKEN:
-        sent = request.headers.get("X-Admin-Token", "")
-        return hmac.compare_digest(sent, config.ADMIN_TOKEN)
-    return True  # Sem token configurado no ambiente, permite acesso local
-
-
 def admin_only(view):
-    """Rotas de administração: exigem o cabeçalho X-Admin-Token."""
+    """Rotas de administração: exigem o cabeçalho X-Admin-Token (bloqueadas se ADMIN_TOKEN não existir)."""
     @wraps(view)
     def wrapper(*args, **kwargs):
-        if not _admin_allowed():
+        sent = request.headers.get("X-Admin-Token", "")
+        if not config.ADMIN_TOKEN or not hmac.compare_digest(sent, config.ADMIN_TOKEN):
             return _reply("error", "Acesso negado.", 403)
         return view(*args, **kwargs)
     return wrapper
@@ -65,13 +58,10 @@ def admin_only(view):
 
 def _field(name: str):
     """Lê um campo de form-data, da query string ou de JSON."""
-    value = request.form.get(name)
-    if value is None:
-        value = request.args.get(name)
+    value = request.form.get(name) or request.args.get(name)
     if value is None:
         payload = request.get_json(silent=True)
-        if isinstance(payload, dict):
-            value = payload.get(name)
+        value = payload.get(name) if isinstance(payload, dict) else None
     return value
 
 
@@ -88,17 +78,16 @@ def _phone_lock(phone: str) -> threading.Lock:
         return _phone_locks[phone]
 
 
-# --- WhatsApp oficial (Meta) -------------------------------------------------------------
+# --- WhatsApp oficial (Meta) -------------------------------------------------------
 
 def _replies_for(person, message: IncomingMessage) -> list[Reply]:
     """Decide o que fazer com a mensagem e devolve as respostas."""
     phone = message.phone
 
     if message.type == "text":
-        text = message.text
-        if "http" in text.lower():
+        if "http" in message.text.lower():
             whatsapp_client.send_text(phone, READING_MESSAGE)
-        return [chat.handle_text(person, text)]
+        return [chat.handle_text(person, message.text)]
 
     if message.type == "interactive":
         return [chat.handle_text(person, message.button_id)]
@@ -149,18 +138,16 @@ def meta_verify():
 
 @app.post("/webhook/meta")
 def meta_receive():
-    raw_body = request.get_data()
-    if not _valid_signature(raw_body, request.headers.get("X-Hub-Signature-256")):
+    if not _valid_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
         return "Forbidden", 403
 
-    payload = request.get_json(silent=True) or {}
-    for message in parse_messages(payload):
+    for message in parse_messages(request.get_json(silent=True) or {}):
         if repository.mark_message_processed(message.id):  # ignora reenvios da Meta
             _executor.submit(_process_incoming, message)
     return "", 200
 
 
-# --- Administração -------------------------------------------------------------------------
+# --- Administração -----------------------------------------------------------------
 
 @app.get("/people")
 @admin_only
@@ -178,10 +165,10 @@ def create_person():
     try:
         person_id = repository.create_person(name, phone)
     except ValueError:
-        return _reply("error", "❌ Telefone inválido. Use DDD + número (ex.: 41 99999-9999).", 400)
+        return _reply("error", INVALID_PHONE_MESSAGE, 400)
     except repository.DuplicatePersonError:
         return _reply("error", "❌ Já existe uma pessoa com esse nome ou telefone.", 409)
-    return jsonify({"id": person_id, "name": name, "phone": repository.get_person(person_id)["phone"]}), 201
+    return jsonify(dict(repository.get_person(person_id))), 201
 
 
 @app.patch("/people/<int:person_id>")
@@ -189,12 +176,13 @@ def create_person():
 def update_person(person_id: int):
     """Troca o telefone ou desativa/reativa uma pessoa, mantendo todo o histórico dela."""
     payload = request.get_json(silent=True) or {}
-    phone = payload.get("phone")
     active = payload.get("active")
+    if active is not None and not isinstance(active, bool):
+        return _reply("error", "❌ O campo 'active' deve ser true ou false.", 400)
     try:
-        found = repository.update_person(person_id, phone=phone, active=active)
+        found = repository.update_person(person_id, phone=payload.get("phone"), active=active)
     except ValueError:
-        return _reply("error", "❌ Telefone inválido. Use DDD + número (ex.: 41 99999-9999).", 400)
+        return _reply("error", INVALID_PHONE_MESSAGE, 400)
     except repository.DuplicatePersonError:
         return _reply("error", "❌ Já existe uma pessoa com esse telefone.", 409)
     if not found:

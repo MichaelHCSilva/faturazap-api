@@ -1,16 +1,17 @@
 #C:\Users\micha\OneDrive\Documentos\FaturaZap\src\services\conversation.py
-"""Conversa guiada por cliques: mostra o documento lido, atribui cada item e só grava após confirmação.
+"""Conversa guiada: mostra o documento lido, a IA divide os itens pela frase do usuário e só grava após confirmação.
 
 Fluxo (o estado fica no rascunho, no banco):
-    REVIEW  -> documento lido: "Tudo meu" ou "Dividir itens"
-    ITEM    -> um item por vez: marca quem participou e segue
-    CONFIRM -> tabela final com o responsável de cada item: "Gravar" ou "Corrigir"
+    REVIEW  -> documento lido: o usuário escreve a divisão (IA) ou usa "Tudo meu" / "Dividir itens"
+    ITEM    -> plano B manual: um item por vez, marcando quem participou
+    CONFIRM -> tabela final com o responsável de cada item: "Gravar", "Corrigir" ou escrever o ajuste
     gravado -> só aqui os dados vão para o banco
 
-As mensagens do usuário chegam como comandos curtos (valor dos botões), por exemplo
-"mode:split", "toggle:2", "next", "save".
+Comandos de botão chegam curtos ("mode:split", "toggle:2", "next", "save"); qualquer outro texto
+é interpretado pela IA como instrução de divisão.
 """
 import logging
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -18,8 +19,9 @@ from src.core import repository
 from src.core.formatting import format_brl, format_cents
 from src.core.repository import DuplicateStatementError, NewStatement
 from src.core.splitting import build_shares
-from src.services import drafts
+from src.services import drafts, gemini_service
 from src.services.drafts import CONFIRM, ITEM, PICK_ITEM, REVIEW, Draft
+from src.services.gemini_service import GeminiError
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +29,11 @@ HELP_TEXT = (
     "Não há nada em andamento. Envie um cupom (link do QR Code ou foto) ou uma fatura em PDF. "
     "Para ver seus gastos, use *Resumo* ou *Lançamentos*."
 )
-INCOMPLETE_ITEMS_TEXT = (
-    "⚠️ Não consegui capturar todos os itens do cupom (a soma dos itens lidos não confere com o total). "
-    "Envie uma foto pegando o cupom inteiro ou o link/QR Code da nota."
-)
-# Tolerância para arredondamento de centavos ao distribuir descontos/acréscimos nos itens.
-MAX_ROUNDING_DIFF = 0.10
+SPLIT_HINT = "\n\n💬 Escreva quem dividiu (ex.: _dividi com a Ana, só o leite foi meu_) ou use os botões."
+AI_FAIL_NOTE = "⏳ A IA não respondeu agora. Tente escrever de novo ou use os botões."
+AI_UNCLEAR_NOTE = "Não consegui montar a divisão. Escreva de outro jeito (ex.: _dividi tudo com a Ana_)."
+# Diferença (R$) entre a soma dos itens e o total a partir da qual o usuário é avisado.
+TOTAL_WARN_DIFF = 0.10
 # Com mais itens que isto, a lista de "corrigir item" não cabe em botões: a pessoa digita o número.
 MAX_PICK_BUTTONS = 8
 _RESUME = {"continuar", "pendencias", "pendências"}
@@ -63,6 +64,12 @@ def _people(active_only: bool = False) -> dict[int, str]:
     return {row["id"]: row["name"] for row in repository.list_people(active_only)}
 
 
+def _norm(text: str) -> str:
+    """Minúsculas e sem acento, para casar nomes devolvidos pela IA."""
+    decomposed = unicodedata.normalize("NFD", text or "")
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower().strip()
+
+
 def _origin(statement: NewStatement) -> str:
     return statement.store_name or statement.card_name
 
@@ -79,27 +86,23 @@ def _items_table(statement: NewStatement) -> dict:
     }
 
 
-def _has_items_total_mismatch(statement: NewStatement) -> bool:
+def _total_note(statement: NewStatement) -> str:
+    """Aviso quando a soma dos itens não bate com o total do cupom. Nunca bloqueia: a lista sempre aparece."""
     items_sum = round(sum(item.amount for item in statement.items), 2)
     diff = round(abs(items_sum - statement.total_amount), 2)
-    if diff > MAX_ROUNDING_DIFF:
-        logger.warning(
-            "Divergência soma/total: items_count=%d items_sum=%.2f total_amount=%.2f diff=%.2f",
-            len(statement.items),
-            items_sum,
-            statement.total_amount,
-            diff,
-        )
-        return True
-    if diff > 0:
-        logger.info(
-            "Diferença de arredondamento aceita: items_count=%d items_sum=%.2f total_amount=%.2f diff=%.2f",
-            len(statement.items),
-            items_sum,
-            statement.total_amount,
-            diff,
-        )
-    return False
+    if diff <= TOTAL_WARN_DIFF:
+        return ""
+    logger.warning(
+        "Divergência soma/total: items_count=%d items_sum=%.2f total_amount=%.2f diff=%.2f",
+        len(statement.items),
+        items_sum,
+        statement.total_amount,
+        diff,
+    )
+    return (
+        f"⚠️ A soma dos itens ({format_brl(items_sum)}) difere do total do cupom "
+        f"({format_brl(statement.total_amount)}) em {format_brl(diff)}. Confira a lista.\n\n"
+    )
 
 
 def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int, int]]]:
@@ -139,8 +142,8 @@ def _review_prompt(owner_id: int, draft: Draft) -> Reply:
     statement = draft.statement
     owner = repository.get_person(owner_id)
     return Reply(
-        f"{owner['name']}, li *{_origin(statement)}* ({statement.due_date}): "
-        f"{format_brl(statement.total_amount)}. Confere se está certo:",
+        f"{_total_note(statement)}{owner['name']}, li *{_origin(statement)}* ({statement.due_date}): "
+        f"{format_brl(statement.total_amount)}. Confere se está certo:{SPLIT_HINT}",
         _items_table(statement),
         [
             Chip("✅ Tudo meu", "mode:mine"),
@@ -175,7 +178,8 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
 def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
     table, _ = _final_table(draft, owner_id)
     return Reply(
-        f"Confere o resultado de *{_origin(draft.statement)}*. Posso gravar?",
+        f"Confere o resultado de *{_origin(draft.statement)}*. Posso gravar? "
+        f"(Para ajustar, escreva, ex.: _o item 3 foi só da Ana_)",
         table,
         [
             Chip("✅ Gravar", "save"),
@@ -242,9 +246,6 @@ def _details(owner_id: int, draft: Draft) -> Reply:
 
 def add_document(owner_id: int, statement: NewStatement) -> Reply:
     """Registra um documento lido (ainda sem gravar) e começa a conversa, ou o enfileira."""
-    if _has_items_total_mismatch(statement):
-        return Reply(INCOMPLETE_ITEMS_TEXT, status="warning")
-
     if drafts.has_identifier(statement.identifier):
         return Reply("ℹ️ Esse documento já está em andamento.")
 
@@ -257,7 +258,45 @@ def add_document(owner_id: int, statement: NewStatement) -> Reply:
     return _prompt(owner_id, draft)
 
 
-# --- Respostas do usuário ----------------------------------------------------------
+# --- Divisão por IA ----------------------------------------------------------------
+
+def _ai_split(owner_id: int, draft: Draft, text: str) -> Reply:
+    """A IA lê a frase do usuário e define quem dividiu cada item."""
+    people = _people(active_only=True)
+    items = draft.statement.items
+    owner_name = people.get(owner_id) or (repository.get_person(owner_id) or {"name": "eu"})["name"]
+    current = {
+        index + 1: [people[pid] for pid in ids if pid in people]
+        for index, ids in draft.assignments.items()
+    } or None
+
+    try:
+        result = gemini_service.parse_split(
+            text, [item.description for item in items], list(people.values()), owner_name, current
+        )
+    except GeminiError:
+        logger.exception("Erro ao interpretar a divisão")
+        return _with_note(_prompt(owner_id, draft), AI_FAIL_NOTE)
+
+    by_name = {_norm(name): pid for pid, name in people.items()}
+    assignments: dict[int, list[int]] = {}
+    for entry in result.assignments:
+        index = entry.item - 1
+        ids = [by_name.get(_norm(name)) for name in entry.people]
+        if not 0 <= index < len(items) or not ids or None in ids:
+            return _with_note(_prompt(owner_id, draft), result.unclear or AI_UNCLEAR_NOTE)
+        assignments[index] = sorted(set(ids))
+
+    if result.unclear or len(assignments) != len(items):
+        return _with_note(_prompt(owner_id, draft), result.unclear or AI_UNCLEAR_NOTE)
+
+    draft.assignments = assignments
+    draft.editing = False
+    draft.state = CONFIRM
+    return _prompt(owner_id, draft)
+
+
+# --- Respostas do usuário (botões) -------------------------------------------------
 
 def _enter_item(owner_id: int, draft: Draft, index: int) -> None:
     draft.state = ITEM
@@ -362,7 +401,7 @@ _HANDLERS = {REVIEW: _on_review, ITEM: _on_item, CONFIRM: _on_confirm, PICK_ITEM
 
 
 def handle_message(owner_id: int, text: str) -> Reply:
-    """Recebe o comando (valor de um botão ou texto digitado) e devolve o próximo passo."""
+    """Recebe o comando (valor de um botão) ou uma frase livre e devolve o próximo passo."""
     draft = drafts.current(owner_id)
     if draft is None:
         return help_reply()
@@ -378,6 +417,8 @@ def handle_message(owner_id: int, text: str) -> Reply:
 
     reply = _HANDLERS[draft.state](owner_id, draft, cmd)
     if reply is None:
-        return _with_note(_prompt(owner_id, draft), "Não entendi. Use os botões abaixo.")
+        if draft.state == PICK_ITEM:
+            return _with_note(_prompt(owner_id, draft), "Não entendi. Use os botões abaixo.")
+        reply = _ai_split(owner_id, draft, text.strip())  # frase livre: a IA define a divisão
     drafts.save(draft)  # guarda o ponto da conversa (se o rascunho foi gravado/cancelado, não faz nada)
     return reply

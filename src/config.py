@@ -21,20 +21,17 @@ GEMINI_FALLBACK_MODELS = tuple(
 GEMINI_MAX_ATTEMPTS = max(1, int(os.getenv("GEMINI_MAX_ATTEMPTS", "2")))  # por modelo
 GEMINI_RETRY_DELAY_SECONDS = float(os.getenv("GEMINI_RETRY_DELAY_SECONDS", "2"))
 
-# Scraping da SEFAZ
-SEFAZ_TIMEOUT_SECONDS = 15
-SEFAZ_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
 # Só aceita links de domínios fiscais (evita que o webhook seja usado para acessar URLs arbitrárias).
 ALLOWED_QRCODE_HOST_SUFFIXES = (".gov.br",)
-MAX_PAGE_TEXT_CHARS = 120_000
+
+# Endereço de consulta da nota só pela chave de 44 dígitos, com {access_key} no lugar da chave.
+# Deixe vazio se a SEFAZ não tiver um link público assim (o QR Code continua funcionando).
+SEFAZ_KEY_URL_TEMPLATE = os.getenv("SEFAZ_KEY_URL_TEMPLATE", "")
 
 # API
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
-# Documentos lidos que ainda não foram confirmados (ficam só em memória) expiram depois disto.
+# Documentos lidos e ainda não confirmados (guardados em rascunho no banco) expiram depois disto.
 DRAFT_TTL_SECONDS = 24 * 60 * 60
 
 # WhatsApp oficial (API da Meta). Sem token e id do número, o canal fica desligado.
@@ -44,10 +41,7 @@ WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "13400960991984
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "6251f6d9f94ad47681dce944ddec854f")  # valida a assinatura das mensagens
 WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v25.0")  # confira a versão atual no painel da Meta
 
-# Simulador web e rotas de teste. Desligue (SIMULATOR_ENABLED=0) ao expor o servidor na internet:
-# elas deixam qualquer um falar "como" qualquer pessoa.
-SIMULATOR_ENABLED = os.getenv("SIMULATOR_ENABLED", "1") == "1"
-# Protege as rotas de administração (cadastro de pessoas, reprocessamento) quando definido.
+# Protege as rotas de administração (cadastro de pessoas, reprocessamento). Sem token, ficam bloqueadas.
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 
 # Nomes das "origens" usadas na tabela cards
