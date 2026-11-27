@@ -21,11 +21,20 @@ class DuplicatePersonError(Exception):
 class NewItem:
     purchase_date: str
     description: str
-    amount: float
+    amount: float                       # valor total do item, antes do desconto
     city: Optional[str] = None
     street: Optional[str] = None
     number: Optional[str] = None
     installment: Optional[str] = None
+    quantity: Optional[float] = None
+    unit: Optional[str] = None
+    unit_price: Optional[float] = None
+    discount: Optional[float] = 0.0
+
+    @property
+    def net_amount(self) -> float:
+        """Valor do item depois do desconto: é a base da divisão e do que é gravado."""
+        return round(max(self.amount - (self.discount or 0.0), 0.0), 2)
 
 
 @dataclass
@@ -176,7 +185,8 @@ def _get_or_create_card(conn: sqlite3.Connection, name: str) -> int:
 def save_statement(statement: NewStatement, shares: Sequence[tuple[int, int, int]] = ()) -> int:
     """Grava extrato, itens e divisão numa única transação. Retorna o id do extrato.
 
-    `shares` é uma lista de (posição do item, id da pessoa, centavos).
+    `shares` é uma lista de (posição do item, id da pessoa, centavos). O valor gravado de cada item
+    é o líquido (depois do desconto), o mesmo que serviu de base para a divisão.
     """
     with get_connection() as conn:
         card_id = _get_or_create_card(conn, statement.card_name)
@@ -213,7 +223,7 @@ def save_statement(statement: NewStatement, shares: Sequence[tuple[int, int, int
                     i.city,
                     i.street,
                     i.number,
-                    i.amount,
+                    i.net_amount,
                     i.installment,
                 ),
             ).lastrowid

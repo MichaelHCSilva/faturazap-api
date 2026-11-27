@@ -1,4 +1,5 @@
 #C:\Users\micha\OneDrive\Documentos\FaturaZap\src\config.py
+
 """Configurações centrais do FaturaZap."""
 import os
 from pathlib import Path
@@ -19,14 +20,24 @@ GEMINI_FALLBACK_MODELS = tuple(
     m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite").split(",") if m.strip()
 )
 GEMINI_MAX_ATTEMPTS = max(1, int(os.getenv("GEMINI_MAX_ATTEMPTS", "2")))  # por modelo
-GEMINI_RETRY_DELAY_SECONDS = float(os.getenv("GEMINI_RETRY_DELAY_SECONDS", "2"))
+GEMINI_RETRY_DELAY_SECONDS = float(os.getenv("GEMINI_RETRY_DELAY_SECONDS", "1.5"))
+
+# Leitura local de QR Code (sem IA)
+QR_DEEP_SECONDS = float(os.getenv("QR_DEEP_SECONDS", "6.0"))  # tempo máximo da busca profunda
+MAX_QR_WIDTH = int(os.getenv("MAX_QR_WIDTH", "3200"))
+QR_SCAN_MAX_WIDTH = int(os.getenv("QR_SCAN_MAX_WIDTH", "1600"))
+
+# Qualidade mínima da foto (usada só para orientar o usuário quando o QR Code não foi lido).
+# Ajuste olhando o log "Foto sem QR legível: brilho=... nitidez=... largura_qr=...".
+PHOTO_MIN_BRIGHTNESS = float(os.getenv("PHOTO_MIN_BRIGHTNESS", "110"))  # brilho do papel (0 a 255)
+PHOTO_MIN_SHARPNESS = float(os.getenv("PHOTO_MIN_SHARPNESS", "40"))     # variância do Laplaciano
+QR_MIN_WIDTH_PX = int(os.getenv("QR_MIN_WIDTH_PX", "150"))              # largura mínima do QR na foto
+
+# Largura máxima da imagem enviada à IA (comprovante de maquininha): menos bytes, menos tokens.
+AI_IMAGE_MAX_WIDTH = int(os.getenv("AI_IMAGE_MAX_WIDTH", "1600"))
 
 # Só aceita links de domínios fiscais (evita que o webhook seja usado para acessar URLs arbitrárias).
 ALLOWED_QRCODE_HOST_SUFFIXES = (".gov.br",)
-
-# Endereço de consulta da nota só pela chave de 44 dígitos, com {access_key} no lugar da chave.
-# Deixe vazio se a SEFAZ não tiver um link público assim (o QR Code continua funcionando).
-SEFAZ_KEY_URL_TEMPLATE = os.getenv("SEFAZ_KEY_URL_TEMPLATE", "")
 
 # API
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024

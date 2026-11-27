@@ -8,6 +8,9 @@ Limites do WhatsApp que moldam o formato:
   - botões: no máximo 3, com título de até 20 caracteres;
   - lista: no máximo 10 itens, com título de até 24 caracteres.
 Tabelas não existem no WhatsApp: viram linhas de texto.
+
+As colunas são localizadas pelo nome: "Valor" é a base; Qtd, Vl. unit. e Desc. (quando existem) vão numa
+linha de detalhe; o que vem depois de "Valor" (Responsável e a parte de cada pessoa) vai como complemento.
 """
 import logging
 
@@ -40,10 +43,28 @@ def _chunk(text: str, size: int = MAX_TEXT) -> list[str]:
     return parts or [""]
 
 
-def _extras(columns: list[str], row: list[str]) -> list[str]:
-    """Colunas além de #, item e valor (responsável e parte de cada pessoa)."""
+def _cell(columns: list[str], row: list[str], name: str) -> str:
+    """Conteúdo da coluna `name` na linha, ou vazio se a coluna não existe."""
+    return row[columns.index(name)] if name in columns else ""
+
+
+def _detail(columns: list[str], row: list[str]) -> str:
+    """Quantidade, valor unitário e desconto do item, numa linha só (ex.: "6 UN × R$ 2,39 · desc. R$ 0,60")."""
+    quantity, unit_price, discount = _cell(columns, row, "Qtd"), _cell(columns, row, "Vl. unit."), _cell(columns, row, "Desc.")
+    parts = []
+    if quantity and unit_price:
+        parts.append(f"{quantity} × {unit_price}")
+    elif quantity or unit_price:
+        parts.append(quantity or f"× {unit_price}")
+    if discount:
+        parts.append(f"desc. {discount}")
+    return " · ".join(parts)
+
+
+def _extras(columns: list[str], row: list[str], start: int) -> list[str]:
+    """Colunas depois do valor: responsável e parte de cada pessoa."""
     extras = []
-    for index in range(3, len(columns)):
+    for index in range(start, len(columns)):
         if not row[index]:
             continue
         extras.append(row[index] if columns[index] == "Responsável" else f"{columns[index]} {row[index]}")
@@ -52,16 +73,20 @@ def _extras(columns: list[str], row: list[str]) -> list[str]:
 
 def table_to_text(table: dict) -> str:
     columns = table["columns"]
+    value_index = columns.index("Valor")
     lines = []
     for row in table["rows"]:
-        lines.append(f"{row[0]}. {row[1]} — {row[2]}")
-        extras = _extras(columns, row)
+        lines.append(f"{row[0]}. {row[1]} — {row[value_index]}")
+        detail = _detail(columns, row)
+        extras = _extras(columns, row, value_index + 1)
+        if detail:
+            lines.append("   " + detail)
         if extras:
             lines.append("   " + " · ".join(extras))
     footer = table.get("footer")
     if footer:
-        extras = _extras(columns, footer)
-        lines.append(f"*{footer[1]}:* {footer[2]}" + (" · " + " · ".join(extras) if extras else ""))
+        extras = _extras(columns, footer, value_index + 1)
+        lines.append(f"*{footer[1]}:* {footer[value_index]}" + (" · " + " · ".join(extras) if extras else ""))
     return "\n".join(lines)
 
 

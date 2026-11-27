@@ -17,7 +17,7 @@ from typing import Optional
 
 from src.core import repository
 from src.core.formatting import format_brl, format_cents
-from src.core.repository import DuplicateStatementError, NewStatement
+from src.core.repository import DuplicateStatementError, NewItem, NewStatement
 from src.core.splitting import build_shares
 from src.services import drafts, gemini_service
 from src.services.drafts import CONFIRM, ITEM, PICK_ITEM, REVIEW, Draft
@@ -26,7 +26,7 @@ from src.services.gemini_service import GeminiError
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = (
-    "Não há nada em andamento. Envie um cupom (link do QR Code ou foto) ou uma fatura em PDF. "
+    "Não há nada em andamento. Envie um cupom (link ou foto do QR Code) ou uma fatura em PDF. "
     "Para ver seus gastos, use *Resumo* ou *Lançamentos*."
 )
 SPLIT_HINT = "\n\n💬 Escreva quem dividiu (ex.: _dividi com a Ana, só o leite foi meu_) ou use os botões."
@@ -74,21 +74,45 @@ def _origin(statement: NewStatement) -> str:
     return statement.store_name or statement.card_name
 
 
+def _qty_text(item: NewItem) -> str:
+    """Quantidade com a unidade: "2 UN", "0,250 KG". Vazio se o documento não traz quantidade."""
+    if item.quantity is None:
+        return ""
+    quantity = float(item.quantity)
+    text = f"{quantity:g}" if quantity.is_integer() else f"{quantity:.3f}".replace(".", ",")
+    return f"{text} {item.unit}" if item.unit else text
+
+
 def _items_table(statement: NewStatement) -> dict:
-    rows = [
-        [str(i + 1), item.description, format_brl(item.amount)]
-        for i, item in enumerate(statement.items)
-    ]
-    return {
-        "columns": ["#", "Item", "Valor"],
-        "rows": rows,
-        "footer": ["", "Total", format_brl(statement.total_amount)],
-    }
+    """Lista dos itens lidos. Qtd, valor unitário e desconto só aparecem quando o documento traz esses dados."""
+    items = statement.items
+    has_qty = any(i.quantity is not None or i.unit_price is not None for i in items)
+    has_discount = any((i.discount or 0.0) > 0 for i in items)
+
+    columns = ["#", "Item"]
+    if has_qty:
+        columns += ["Qtd", "Vl. unit."]
+    if has_discount:
+        columns.append("Desc.")
+    columns.append("Valor")
+
+    rows = []
+    for index, item in enumerate(items):
+        row = [str(index + 1), item.description]
+        if has_qty:
+            row += [_qty_text(item), format_brl(item.unit_price) if item.unit_price is not None else ""]
+        if has_discount:
+            row.append(format_brl(item.discount) if (item.discount or 0.0) > 0 else "")
+        row.append(format_brl(item.net_amount))
+        rows.append(row)
+
+    footer = ["", "Total"] + [""] * (len(columns) - 3) + [format_brl(statement.total_amount)]
+    return {"columns": columns, "rows": rows, "footer": footer}
 
 
 def _total_note(statement: NewStatement) -> str:
     """Aviso quando a soma dos itens não bate com o total do cupom. Nunca bloqueia: a lista sempre aparece."""
-    items_sum = round(sum(item.amount for item in statement.items), 2)
+    items_sum = round(sum(item.net_amount for item in statement.items), 2)
     diff = round(abs(items_sum - statement.total_amount), 2)
     if diff <= TOTAL_WARN_DIFF:
         return ""
@@ -109,7 +133,7 @@ def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int
     """Tabela final com o responsável de cada item e a parte de cada pessoa."""
     statement = draft.statement
     people = _people()
-    shares = build_shares([i.amount for i in statement.items], draft.assignments, owner_id)
+    shares = build_shares([i.net_amount for i in statement.items], draft.assignments, owner_id)
 
     involved = sorted({person_id for _, person_id, _ in shares})
     by_item: dict[int, dict[int, int]] = {}
@@ -122,7 +146,7 @@ def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int
         names = [people.get(pid, f"#{pid}") for pid in sorted(parts)]
         who = names[0] if len(names) == 1 else "Dividido: " + ", ".join(names)
         rows.append(
-            [str(index + 1), item.description, format_brl(item.amount), who]
+            [str(index + 1), item.description, format_brl(item.net_amount), who]
             + [format_cents(parts[pid]) if pid in parts else "" for pid in involved]
         )
 
@@ -168,7 +192,7 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
     chips.append(Chip("ℹ️ Detalhes", "details"))
     chips.append(Chip("🗑️ Cancelar", "cancel"))
     return Reply(
-        f"Item {draft.index + 1}/{len(items)}: *{item.description}* ({format_brl(item.amount)}). "
+        f"Item {draft.index + 1}/{len(items)}: *{item.description}* ({format_brl(item.net_amount)}). "
         f"Quem participou? Toque para marcar e depois em *Próximo*.",
         None,
         chips,
@@ -237,7 +261,7 @@ def _details(owner_id: int, draft: Draft) -> Reply:
         lines.append("Endereço: " + " — ".join(p for p in (address, first.city) if p))
     if statement.qrcode:
         lines.append(f"Ticket: {statement.qrcode}")
-    if statement.identifier and not statement.identifier.startswith("pdf:"):
+    if statement.identifier and not statement.identifier.startswith(("pdf:", "pos:")):
         lines.append(f"Chave de acesso: {statement.identifier}")
     return _with_note(_prompt(owner_id, draft), "\n".join(lines))
 

@@ -7,7 +7,11 @@ from pydantic import BaseModel
 
 class ReceiptItem(BaseModel):
     description: str
-    amount: float
+    quantity: Optional[float] = None    # quantidade comprada (ex.: 2, 0.25 para kg)
+    unit: Optional[str] = None          # unidade (UN, KG, L...)
+    unit_price: Optional[float] = None  # valor unitário
+    discount: Optional[float] = None    # desconto do item (valor positivo)
+    amount: float                       # valor total do item
 
 
 class ReceiptData(BaseModel):

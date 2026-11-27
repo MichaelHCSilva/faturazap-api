@@ -26,10 +26,11 @@ app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_BYTES
 
 init_db()
 
-UNKNOWN_NUMBER_MESSAGE = "Não reconheci este número. Peça a quem administra o FaturaZap para cadastrá-lo."
-GENERIC_ERROR_MESSAGE = "❌ Tive um problema ao processar sua mensagem. Tente de novo em instantes."
-READING_MESSAGE = "🔎 Lendo o documento, só um instante..."
-UNSUPPORTED_MESSAGE = "Não entendi esse tipo de mensagem. Envie um texto, uma foto de cupom ou um PDF."
+UNKNOWN_NUMBER_MESSAGE = "Este número não está cadastrado. Solicite o cadastro a quem administra o FaturaZap."
+GENERIC_ERROR_MESSAGE = "❌ Ocorreu um erro ao processar sua mensagem. Tente novamente em instantes."
+READING_MESSAGE = "🔎 Lendo o documento, aguarde um instante..."
+UNSUPPORTED_MESSAGE = "Tipo de mensagem não suportado. Envie um texto, a foto do QR Code de um cupom ou uma fatura em PDF."
+UNSUPPORTED_DOCUMENT_MESSAGE = "Formato de arquivo não suportado. Envie uma fatura em PDF ou a imagem do QR Code do cupom."
 INVALID_PHONE_MESSAGE = "❌ Telefone inválido. Use DDD + número (ex.: 41 99999-9999)."
 
 # A Meta exige resposta em poucos segundos e reenvia se demorarmos; a leitura por IA demora mais.
@@ -80,6 +81,13 @@ def _phone_lock(phone: str) -> threading.Lock:
 
 # --- WhatsApp oficial (Meta) -------------------------------------------------------
 
+def _image_reply(person, message: IncomingMessage) -> Reply:
+    """Foto ou imagem enviada como documento (sem compressão do WhatsApp): lê o QR Code do cupom."""
+    whatsapp_client.send_text(message.phone, READING_MESSAGE)
+    data, mime = whatsapp_client.download_media(message.media_id)
+    return chat.handle_image(person, data, mime if mime.startswith("image/") else "image/jpeg")
+
+
 def _replies_for(person, message: IncomingMessage) -> list[Reply]:
     """Decide o que fazer com a mensagem e devolve as respostas."""
     phone = message.phone
@@ -93,16 +101,16 @@ def _replies_for(person, message: IncomingMessage) -> list[Reply]:
         return [chat.handle_text(person, message.button_id)]
 
     if message.type == "image":
-        whatsapp_client.send_text(phone, READING_MESSAGE)
-        data, mime = whatsapp_client.download_media(message.media_id)
-        return [chat.handle_image(person, data, mime if mime.startswith("image/") else "image/jpeg")]
+        return [_image_reply(person, message)]
 
     if message.type == "document":
-        if message.mime_type != "application/pdf":
-            return [Reply("Só consigo ler documentos em PDF.", status="warning")]
-        whatsapp_client.send_text(phone, READING_MESSAGE)
-        data, _ = whatsapp_client.download_media(message.media_id)
-        return [chat.handle_pdf(person, data)]
+        if message.mime_type == "application/pdf":
+            whatsapp_client.send_text(phone, READING_MESSAGE)
+            data, _ = whatsapp_client.download_media(message.media_id)
+            return [chat.handle_pdf(person, data)]
+        if message.mime_type.startswith("image/"):
+            return [_image_reply(person, message)]
+        return [Reply(UNSUPPORTED_DOCUMENT_MESSAGE, status="warning")]
 
     return [Reply(UNSUPPORTED_MESSAGE, status="warning")]
 
@@ -122,7 +130,7 @@ def _process_incoming(message: IncomingMessage) -> None:
             try:
                 whatsapp_client.send_text(message.phone, GENERIC_ERROR_MESSAGE)
             except Exception:
-                logger.exception("Também não consegui avisar o usuário do erro")
+                logger.exception("Também não foi possível avisar o usuário do erro")
 
 
 @app.get("/webhook/meta")
