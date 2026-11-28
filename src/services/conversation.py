@@ -9,6 +9,9 @@ Fluxo (o estado fica no rascunho, no banco):
 
 Comandos de botão chegam curtos ("mode:split", "toggle:2", "next", "save"); qualquer outro texto
 é interpretado pela IA como instrução de divisão.
+
+Nos estados REVIEW e CONFIRM a resposta é só a tabela (com o nome da loja em "title") e os botões:
+o texto fica vazio, a menos que haja um aviso.
 """
 import logging
 import unicodedata
@@ -29,7 +32,6 @@ HELP_TEXT = (
     "Não há nada em andamento. Envie um cupom (link ou foto do QR Code) ou uma fatura em PDF. "
     "Para ver seus gastos, use *Resumo* ou *Lançamentos*."
 )
-SPLIT_HINT = "\n\n💬 Escreva quem dividiu (ex.: _dividi com a Ana, só o leite foi meu_) ou use os botões."
 AI_FAIL_NOTE = "⏳ A IA não respondeu agora. Tente escrever de novo ou use os botões."
 AI_UNCLEAR_NOTE = "Não consegui montar a divisão. Escreva de outro jeito (ex.: _dividi tudo com a Ana_)."
 # Diferença (R$) entre a soma dos itens e o total a partir da qual o usuário é avisado.
@@ -107,7 +109,7 @@ def _items_table(statement: NewStatement) -> dict:
         rows.append(row)
 
     footer = ["", "Total"] + [""] * (len(columns) - 3) + [format_brl(statement.total_amount)]
-    return {"columns": columns, "rows": rows, "footer": footer}
+    return {"title": _origin(statement), "columns": columns, "rows": rows, "footer": footer}
 
 
 def _total_note(statement: NewStatement) -> str:
@@ -125,7 +127,7 @@ def _total_note(statement: NewStatement) -> str:
     )
     return (
         f"⚠️ A soma dos itens ({format_brl(items_sum)}) difere do total do cupom "
-        f"({format_brl(statement.total_amount)}) em {format_brl(diff)}. Confira a lista.\n\n"
+        f"({format_brl(statement.total_amount)}) em {format_brl(diff)}. Confira a lista."
     )
 
 
@@ -152,6 +154,7 @@ def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int
 
     totals = {pid: sum(c for _, p, c in shares if p == pid) for pid in involved}
     table = {
+        "title": _origin(statement),
         "columns": ["#", "Item", "Valor", "Responsável"] + [people.get(pid, f"#{pid}") for pid in involved],
         "rows": rows,
         "footer": ["", "Total", format_brl(statement.total_amount), ""]
@@ -164,10 +167,8 @@ def _final_table(draft: Draft, owner_id: int) -> tuple[dict, list[tuple[int, int
 
 def _review_prompt(owner_id: int, draft: Draft) -> Reply:
     statement = draft.statement
-    owner = repository.get_person(owner_id)
     return Reply(
-        f"{_total_note(statement)}{owner['name']}, li *{_origin(statement)}* ({statement.due_date}): "
-        f"{format_brl(statement.total_amount)}. Confere se está certo:{SPLIT_HINT}",
+        _total_note(statement),  # vazio, a menos que a soma dos itens não bata com o total
         _items_table(statement),
         [
             Chip("✅ Tudo meu", "mode:mine"),
@@ -202,8 +203,7 @@ def _item_prompt(owner_id: int, draft: Draft) -> Reply:
 def _confirm_prompt(owner_id: int, draft: Draft) -> Reply:
     table, _ = _final_table(draft, owner_id)
     return Reply(
-        f"Confere o resultado de *{_origin(draft.statement)}*. Posso gravar? "
-        f"(Para ajustar, escreva, ex.: _o item 3 foi só da Ana_)",
+        "",
         table,
         [
             Chip("✅ Gravar", "save"),
@@ -237,7 +237,7 @@ def _prompt(owner_id: int, draft: Draft) -> Reply:
 
 
 def _with_note(reply: Reply, note: str) -> Reply:
-    reply.text = f"{note}\n\n{reply.text}"
+    reply.text = f"{note}\n\n{reply.text}".strip()
     return reply
 
 
@@ -247,7 +247,7 @@ def _after(owner_id: int, message: str) -> Reply:
     if following is None:
         return Reply(message)
     reply = _prompt(owner_id, following)
-    reply.text = f"{message}\n\nPróximo documento da fila:\n{reply.text}"
+    reply.text = f"{message}\n\nPróximo documento da fila:\n{reply.text}".strip()
     return reply
 
 

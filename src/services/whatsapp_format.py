@@ -4,15 +4,28 @@
 
 Limites do WhatsApp que moldam o formato:
   - texto: 4096 caracteres;
-  - mensagem interativa: corpo de 1024 caracteres;
+  - mensagem interativa: corpo de 1024 caracteres (obrigatório, não pode ser vazio);
   - botões: no máximo 3, com título de até 20 caracteres;
   - lista: no máximo 10 itens, com título de até 24 caracteres.
-Tabelas não existem no WhatsApp: viram linhas de texto.
 
-As colunas são localizadas pelo nome: "Valor" é a base; Qtd, Vl. unit. e Desc. (quando existem) vão numa
-linha de detalhe; o que vem depois de "Valor" (Responsável e a parte de cada pessoa) vai como complemento.
+A tabela vira um "cupom" em fonte monoespaçada (bloco ```), uma linha por item:
+
+        IRMAOS MUFFATO E CIA LTDA
+    ----------------------------------------
+    ITEM             QTD  UNIT.  VALOR RESP.
+    01 PAO WICKBOLD  1un  14,09  14,09   M
+    ----------------------------------------
+    TOTAL A PAGAR:              R$ 114,05
+
+O nome da loja vem em table["title"]. As colunas são localizadas pelo nome. Qtd e Unit. só aparecem
+se o documento traz esses dados. Na tabela final, as colunas depois de "Responsável" são as pessoas:
+delas saem as iniciais e o "RESUMO POR RESPONSÁVEL".
+
+Resposta com tabela: o cupom e o botão de opções. Se houver texto (aviso), ele vai no corpo do botão.
 """
 import logging
+import unicodedata
+from dataclasses import dataclass
 
 from src.services.conversation import Chip, Reply
 
@@ -24,6 +37,28 @@ MAX_BUTTONS = 3
 MAX_LIST_ROWS = 10
 BUTTON_TITLE = 20
 ROW_TITLE = 24
+
+# Corpo mínimo da mensagem de opções (a API do WhatsApp não aceita corpo vazio).
+OPTIONS_BODY = "Escolha uma opção:"
+
+# Largura do cupom em caracteres. Se quebrar linha no seu celular, diminua TABLE_WIDTH.
+TABLE_WIDTH = 40
+DESC_MIN = 10
+QTY_W, UNIT_W, VALUE_W, RESP_W = 8, 6, 7, 5
+NUMBER_W = 3  # "01 "
+
+_SPLIT_PREFIX = "Dividido: "
+_QTY_COLS = ("Qtd",)
+_UNIT_COLS = ("Unit.", "Vl. unit.")
+
+
+@dataclass
+class Layout:
+    has_qty: bool
+    has_unit: bool
+    has_resp: bool
+    label_w: int
+    width: int
 
 
 def _clip(text: str, size: int) -> str:
@@ -43,51 +78,133 @@ def _chunk(text: str, size: int = MAX_TEXT) -> list[str]:
     return parts or [""]
 
 
-def _cell(columns: list[str], row: list[str], name: str) -> str:
-    """Conteúdo da coluna `name` na linha, ou vazio se a coluna não existe."""
-    return row[columns.index(name)] if name in columns else ""
+def _norm(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text or "")
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).upper().strip()
 
 
-def _detail(columns: list[str], row: list[str]) -> str:
-    """Quantidade, valor unitário e desconto do item, numa linha só (ex.: "6 UN × R$ 2,39 · desc. R$ 0,60")."""
-    quantity, unit_price, discount = _cell(columns, row, "Qtd"), _cell(columns, row, "Vl. unit."), _cell(columns, row, "Desc.")
-    parts = []
-    if quantity and unit_price:
-        parts.append(f"{quantity} × {unit_price}")
-    elif quantity or unit_price:
-        parts.append(quantity or f"× {unit_price}")
-    if discount:
-        parts.append(f"desc. {discount}")
-    return " · ".join(parts)
+def _initials(names: list[str]) -> dict[str, str]:
+    """Iniciais únicas por nome: "M", "A"... Se duas começam igual, usa mais letras ("An", "Al")."""
+    keys = {name: (_norm(name) or "?") for name in names}
+    result = {}
+    for name, key in keys.items():
+        size = 1
+        while size < len(key) and any(o != name and keys[o].startswith(key[:size]) for o in keys):
+            size += 1
+        result[name] = key[:1] + key[1:size].lower()
+    return result
 
 
-def _extras(columns: list[str], row: list[str], start: int) -> list[str]:
-    """Colunas depois do valor: responsável e parte de cada pessoa."""
-    extras = []
-    for index in range(start, len(columns)):
-        if not row[index]:
-            continue
-        extras.append(row[index] if columns[index] == "Responsável" else f"{columns[index]} {row[index]}")
-    return extras
+def _cell(columns: list[str], row: list[str], *names: str) -> str:
+    """Conteúdo da primeira coluna existente entre `names`, ou vazio."""
+    for name in names:
+        if name in columns:
+            return row[columns.index(name)]
+    return ""
 
 
-def table_to_text(table: dict) -> str:
+def _money(text: str) -> str:
+    """Tira o "R$" da célula: nas linhas do cupom o valor vai sem o símbolo."""
+    return (text or "").replace("R$", "").strip()
+
+
+def _to_float(text: str) -> float:
+    cleaned = _money(text).replace(".", "").replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _fmt(value: float) -> str:
+    return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _pair(left: str, right: str, width: int) -> str:
+    """Texto à esquerda e valor colado na direita do cupom."""
+    return f"{left}{right:>{max(width - len(left), len(right))}}"
+
+
+def _layout(columns: list[str]) -> Layout:
+    has_qty = any(c in columns for c in _QTY_COLS)
+    has_unit = any(c in columns for c in _UNIT_COLS)
+    has_resp = "Responsável" in columns
+    others = 1 + VALUE_W
+    others += (1 + QTY_W) if has_qty else 0
+    others += (1 + UNIT_W) if has_unit else 0
+    others += (1 + RESP_W) if has_resp else 0
+    desc = max(DESC_MIN, TABLE_WIDTH - NUMBER_W - others)
+    label_w = NUMBER_W + desc
+    return Layout(has_qty, has_unit, has_resp, label_w, label_w + others)
+
+
+def _row(lay: Layout, label: str, qty: str = "", unit: str = "", value: str = "", resp: str = "") -> str:
+    line = label[: lay.label_w].ljust(lay.label_w)
+    if lay.has_qty:
+        line += f" {qty:>{QTY_W}}"
+    if lay.has_unit:
+        line += f" {unit:>{UNIT_W}}"
+    line += f" {value:>{VALUE_W}}"
+    if lay.has_resp:
+        line += f" {resp:^{RESP_W}}"
+    return line.rstrip()
+
+
+def _who(cell: str, initials: dict[str, str]) -> str:
+    """"Ana" -> "A"; "Dividido: Ana, Michael" -> "A + M"."""
+    if not cell:
+        return ""
+    names = cell[len(_SPLIT_PREFIX):].split(", ") if cell.startswith(_SPLIT_PREFIX) else [cell]
+    return " + ".join(initials.get(name, name[:1].upper()) for name in names)
+
+
+def table_to_text(table: dict) -> list[str]:
+    """Cupom em blocos monoespaçados (mais de um bloco só se passar do limite do WhatsApp)."""
     columns = table["columns"]
-    value_index = columns.index("Valor")
+    lay = _layout(columns)
+    people_start = columns.index("Responsável") + 1 if lay.has_resp else len(columns)
+    people = columns[people_start:]
+    initials = _initials(people)
+    sep = "-" * lay.width
+
     lines = []
+    title = table.get("title") or ""
+    if title:
+        lines.append(title.upper()[: lay.width].center(lay.width).rstrip())
+    lines += [sep, _row(lay, "ITEM", "QTD", "UNIT.", "VALOR", "RESP.")]
+
     for row in table["rows"]:
-        lines.append(f"{row[0]}. {row[1]} — {row[value_index]}")
-        detail = _detail(columns, row)
-        extras = _extras(columns, row, value_index + 1)
-        if detail:
-            lines.append("   " + detail)
-        if extras:
-            lines.append("   " + " · ".join(extras))
+        number = _cell(columns, row, "#")
+        item = _cell(columns, row, "Item")
+        label = f"{number.zfill(2)} {item}" if number else item
+        lines.append(
+            _row(
+                lay,
+                label,
+                _cell(columns, row, *_QTY_COLS).replace(" ", "").lower(),
+                _money(_cell(columns, row, *_UNIT_COLS)),
+                _money(_cell(columns, row, "Valor")),
+                _who(_cell(columns, row, "Responsável"), initials),
+            )
+        )
+    lines.append(sep)
+
     footer = table.get("footer")
     if footer:
-        extras = _extras(columns, footer, value_index + 1)
-        lines.append(f"*{footer[1]}:* {footer[value_index]}" + (" · " + " · ".join(extras) if extras else ""))
-    return "\n".join(lines)
+        total = _to_float(_cell(columns, footer, "Valor"))
+        discount = round(sum(_to_float(_cell(columns, r, "Desc.")) for r in table["rows"]), 2)
+        if discount > 0:
+            lines.append(_pair("TOTAL DOS PRODUTOS", f"R$ {_fmt(total + discount)}", lay.width))
+            lines.append(_pair("DESCONTO", f"R$ {_fmt(discount)}", lay.width))
+        lines.append(_pair("TOTAL A PAGAR:", f"R$ {_fmt(total)}", lay.width))
+
+        if people:
+            lines += [sep, "RESUMO POR RESPONSÁVEL:"]
+            for offset, name in enumerate(people):
+                value = _money(footer[people_start + offset])
+                lines.append(_pair(f"{initials[name]} - {name}", f"R$ {value}", lay.width))
+
+    return [f"```{part}```" for part in _chunk("\n".join(lines), MAX_TEXT - 10)]
 
 
 def _text(body: str) -> dict:
@@ -122,19 +239,20 @@ def _interactive(body: str, chips: list[Chip]) -> dict:
 
 
 def to_payloads(reply: Reply) -> list[dict]:
-    """Lista de mensagens a enviar (texto e/ou interativa) para representar a resposta."""
-    text = reply.text
+    """Lista de mensagens a enviar: o cupom (se houver tabela) e o texto/botões."""
+    payloads: list[dict] = []
     if reply.table:
-        text += "\n\n" + table_to_text(reply.table)
+        payloads += [_text(part) for part in table_to_text(reply.table)]
 
-    if not reply.chips:
-        return [_text(part) for part in _chunk(text)]
+    text = reply.text.strip()
+    if reply.chips:
+        body = text or OPTIONS_BODY
+        if len(body) <= MAX_BODY:
+            payloads.append(_interactive(body, reply.chips))
+        else:
+            payloads += [_text(part) for part in _chunk(text)]
+            payloads.append(_interactive(OPTIONS_BODY, reply.chips))
+    elif text:
+        payloads += [_text(part) for part in _chunk(text)]
 
-    # Tabela ou texto longo vão numa mensagem de texto; a interativa só leva a pergunta curta.
-    if reply.table or len(text) > MAX_BODY:
-        payloads = [_text(part) for part in _chunk(text)]
-        body = "Escolha uma opção:"
-    else:
-        payloads, body = [], text
-    payloads.append(_interactive(body, reply.chips))
     return payloads
